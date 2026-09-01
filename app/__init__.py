@@ -21,8 +21,10 @@ def create_app(config_object="app.config.Config"):
 
     from app.auth.routes import bp as auth_bp
     from app.dcf.routes import bp as dcf_bp
+    from app.dcf.api_routes import bp as api_bp
     app.register_blueprint(auth_bp)
     app.register_blueprint(dcf_bp)
+    app.register_blueprint(api_bp)
 
     register_cli(app)
 
