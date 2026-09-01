@@ -52,22 +52,16 @@ def none_if_zero(v):
     return None if (v is None or v == 0) else v
 
 
-def run_listed_valuation(params: dict) -> dict:
+def fetch_listed_data(params: dict) -> dict:
     """
-    params keys (all already validated/typed by the route):
-      ticker, exchange, historical_years, projection_years, tax_rate,
-      terminal_growth, manual_rf_rate, manual_rm_rate,
-      manual_discount_rate (0 = auto), manual_shares_override (0 = auto),
-      peer_tickers (comma-separated string, may be empty),
-      beta_start_date, beta_end_date (date objects or None),
-      rev_growth_override, opex_margin_override, ebitda_margin_override,
-      capex_ratio_override, depreciation_rate_override, depreciation_method,
-      inventory_days_override, debtor_days_override, creditor_days_override,
-      interest_rate_override, working_capital_pct_override (0 = auto)
+    Fetch step: everything here needs a live external call (Yahoo Finance
+    for financials + beta). This is the slow, rate-limited part — run it
+    once per ticker, cache the return value, and reuse it across many
+    calc_listed_valuation() calls so tweaking a WACC/growth/margin input
+    never re-hits Yahoo Finance.
 
-    Returns a dict the results template renders. Raises ValuationError
-    for expected failure modes (old app used st.error + st.stop() for
-    these — here we raise and the route turns it into a flashed error).
+    params keys used here: ticker, exchange, historical_years,
+    beta_start_date, beta_end_date, manual_shares_override
     """
     ticker = params["ticker"].strip()
     exchange = params["exchange"]
@@ -114,9 +108,15 @@ def run_listed_valuation(params: dict) -> dict:
     )
     is_bank_like = de.show_classification_warning(classification)
 
-    result = {
+    full_ticker = de.get_ticker_with_exchange(ticker, exchange_suffix)
+    beta_start = params.get("beta_start_date")
+    beta_end = params.get("beta_end_date")
+    beta = de.get_stock_beta(full_ticker, period_years=3, beta_start_date=beta_start, beta_end_date=beta_end)
+
+    return {
         "ticker": ticker,
         "exchange": exchange,
+        "exchange_suffix": exchange_suffix,
         "company_name": company_name,
         "csym": csym,
         "shares": shares,
@@ -125,9 +125,42 @@ def run_listed_valuation(params: dict) -> dict:
         "classification": classification,
         "is_bank_like": is_bank_like,
         "financials": financials,
+        "beta": beta,
+        "historical_years": params["historical_years"],
     }
 
-    if is_bank_like:
+
+def calc_listed_valuation(bundle: dict, params: dict) -> dict:
+    """
+    Calc step: recompute from an already-fetched bundle (see
+    fetch_listed_data above) plus whatever the user has currently dialed
+    in. Deliberately makes no calls to fetch_yahoo_financials /
+    extract_financials_listed / get_stock_beta — this is the function
+    that's safe and fast to call on every input change (peer-ticker
+    lookups inside perform_comparative_valuation still hit the network,
+    but land on the existing disk-backed Yahoo cache in yf_ratelimit.py,
+    so repeat calls for the same peers are cheap too).
+    """
+    ticker = bundle["ticker"]
+    exchange = bundle["exchange"]
+    financials = bundle["financials"]
+    shares = bundle["shares"]
+    current_price = bundle["current_price"]
+
+    result = {
+        "ticker": ticker,
+        "exchange": exchange,
+        "company_name": bundle["company_name"],
+        "csym": bundle["csym"],
+        "shares": shares,
+        "shares_source": bundle["shares_source"],
+        "current_price": current_price,
+        "classification": bundle["classification"],
+        "is_bank_like": bundle["is_bank_like"],
+        "financials": financials,
+    }
+
+    if bundle["is_bank_like"]:
         from app.dcf.bank_service import run_bank_valuation
         bank_params = {
             "tax_rate": params["tax_rate"],
@@ -146,22 +179,17 @@ def run_listed_valuation(params: dict) -> dict:
         result["is_bank_valuation"] = True
         return result
 
-    full_ticker = de.get_ticker_with_exchange(ticker, exchange_suffix)
-    beta_start = params.get("beta_start_date")
-    beta_end = params.get("beta_end_date")
-    beta = de.get_stock_beta(full_ticker, period_years=3, beta_start_date=beta_start, beta_end_date=beta_end)
-
     wacc_details = de.calculate_wacc(
         financials,
         params["tax_rate"],
         peer_tickers=None,
         manual_rf_rate=params["manual_rf_rate"],
         manual_rm_rate=params["manual_rm_rate"],
-        beta_start_date=beta_start,
-        beta_end_date=beta_end,
+        beta_start_date=params.get("beta_start_date"),
+        beta_end_date=params.get("beta_end_date"),
     )
-    wacc_details["beta"] = beta
-    wacc_details["ke"] = wacc_details["rf"] + (beta * (wacc_details["rm"] - wacc_details["rf"]))
+    wacc_details["beta"] = bundle["beta"]
+    wacc_details["ke"] = wacc_details["rf"] + (bundle["beta"] * (wacc_details["rm"] - wacc_details["rf"]))
     wacc_details["wacc"] = (
         (wacc_details["we"] / 100 * wacc_details["ke"])
         + (wacc_details["wd"] / 100 * wacc_details["kd_after_tax"])
@@ -207,7 +235,7 @@ def run_listed_valuation(params: dict) -> dict:
     if peer_tickers:
         try:
             comp_results = de.perform_comparative_valuation(
-                ticker, peer_tickers, financials, shares, exchange_suffix, projections=projections
+                ticker, peer_tickers, financials, shares, bundle["exchange_suffix"], projections=projections
             )
         except Exception:
             comp_results = None  # relative valuation is a bonus, not core — fail soft
@@ -246,3 +274,30 @@ def run_listed_valuation(params: dict) -> dict:
         "projection_years": params["projection_years"],
     })
     return result
+
+
+def run_listed_valuation(params: dict) -> dict:
+    """
+    Back-compat wrapper for the existing Jinja form flow (POST /dcf/listed/analyze):
+    fetch + calc in one call, same behavior as before this was split for
+    the real-time JSON API in app/dcf/api_routes.py. The old server-rendered
+    route keeps using this unchanged; only the new API uses the split
+    functions above directly.
+
+    params keys (all already validated/typed by the route):
+      ticker, exchange, historical_years, projection_years, tax_rate,
+      terminal_growth, manual_rf_rate, manual_rm_rate,
+      manual_discount_rate (0 = auto), manual_shares_override (0 = auto),
+      peer_tickers (comma-separated string, may be empty),
+      beta_start_date, beta_end_date (date objects or None),
+      rev_growth_override, opex_margin_override, ebitda_margin_override,
+      capex_ratio_override, depreciation_rate_override, depreciation_method,
+      inventory_days_override, debtor_days_override, creditor_days_override,
+      interest_rate_override, working_capital_pct_override (0 = auto)
+
+    Returns a dict the results template renders. Raises ValuationError
+    for expected failure modes (old app used st.error + st.stop() for
+    these — here we raise and the route turns it into a flashed error).
+    """
+    bundle = fetch_listed_data(params)
+    return calc_listed_valuation(bundle, params)
